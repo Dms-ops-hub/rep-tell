@@ -1,7 +1,8 @@
-# Website: builds frontend/ and publishes it to the Azure Static Web App
-# `rep-tell-web`. Signs in with OIDC as the rep-tell-github identity, which may only read
-# that Static Web App's upload token (fetched at run time, never stored).
-# Settings: deploy/azure-deploy.conf (STATIC_WEB_APP_NAME and WEB_ENV_* build values).
+# Website: builds frontend/ and publishes it to its Azure Static Web App.
+# The upload token, one of two ways:
+# - Actions variable AZURE_STATIC_WEB_APP_HOST set: the secret
+#   AZURE_STATIC_WEB_APPS_API_TOKEN (both set by the platform repo: scripts/account.sh teams).
+# - otherwise: read at run time, signed in with OIDC as this repo's Azure identity (values in deploy/azure-deploy.conf).
 name: Deploy website to Azure
 
 on:
@@ -32,6 +33,8 @@ jobs:
       - name: Read deploy/azure-deploy.conf
         id: conf
         shell: bash
+        env:
+          CO_HOST: ${{ vars.AZURE_STATIC_WEB_APP_HOST }}
         run: |
           set -euo pipefail
           conf=deploy/azure-deploy.conf
@@ -43,21 +46,23 @@ jobs:
           }
           app="$(get APP_NAME)"; sub="$(get AZURE_SUBSCRIPTION_ID)"; tenant="$(get AZURE_TENANT_ID)"
           client="$(get AZURE_CLIENT_ID)"; swa="$(get STATIC_WEB_APP_NAME)"
+          login=oidc; [ -z "${CO_HOST:-}" ] || login=token   # upload token from Actions settings
 
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "::notice::Deploys run only from main (this is ${GITHUB_REF}); skipping."
             echo "ready=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           missing=""
-          for k in app sub tenant client swa; do [ -n "${!k}" ] || missing="$missing $k"; done
+          need="app sub tenant client swa"; [ "$login" = oidc ] || need="app"
+          for k in $need; do [ -n "${!k}" ] || missing="$missing $k"; done
           if [ -n "$missing" ]; then
             echo "::notice::The website isn't set up in Azure yet (empty in $conf:$missing). Ask the Azure platform owner (see deploy/AZURE.md). Skipping."
             echo "ready=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           echo "$app" | grep -Eq '^[a-z][a-z0-9-]{0,31}$' || { echo "::error::bad APP_NAME"; exit 1; }
-          echo "$swa" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,58}$' || { echo "::error::bad STATIC_WEB_APP_NAME"; exit 1; }
-          for v in "$sub" "$tenant" "$client"; do echo "$v" | grep -Eq "$guid" || { echo "::error::bad ID in $conf"; exit 1; }; done
+          [ "$login" = token ] || echo "$swa" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,58}$' || { echo "::error::bad STATIC_WEB_APP_NAME"; exit 1; }
+          [ "$login" = token ] || for v in "$sub" "$tenant" "$client"; do echo "$v" | grep -Eq "$guid" || { echo "::error::bad ID in $conf"; exit 1; }; done
 
           # Website build settings: WEB_ENV_<NAME>=value -> <NAME>=value.
           # Public values only (they end up in the browser's JavaScript).
@@ -77,6 +82,7 @@ jobs:
 
           {
             echo "ready=true"
+            echo "login=$login"
             echo "app=$app"
             echo "sub=$sub"
             echo "tenant=$tenant"
@@ -119,7 +125,7 @@ jobs:
           cp ../deploy/staticwebapp.config.json dist/
 
       - name: Sign in to Azure (OIDC, no stored secret)
-        if: steps.conf.outputs.ready == 'true'
+        if: steps.conf.outputs.ready == 'true' && steps.conf.outputs.login == 'oidc'
         uses: azure/login@v3
         with:
           client-id: ${{ steps.conf.outputs.client }}
@@ -130,10 +136,13 @@ jobs:
         if: steps.conf.outputs.ready == 'true'
         id: token
         env:
+          LOGIN: ${{ steps.conf.outputs.login }}
+          TOKEN_SECRET: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
           APP: ${{ steps.conf.outputs.app }}
           SWA: ${{ steps.conf.outputs.swa }}
         run: |
-          token="$(az staticwebapp secrets list --name "$SWA" --resource-group "$APP" --query properties.apiKey -o tsv)"
+          if [ "$LOGIN" = token ]; then token="$TOKEN_SECRET"
+          else token="$(az staticwebapp secrets list --name "$SWA" --resource-group "$APP" --query properties.apiKey -o tsv)"; fi
           if [ -z "$token" ]; then echo "::error::could not read the upload token of $SWA"; exit 1; fi
           echo "::add-mask::$token"
           echo "value=$token" >> "$GITHUB_OUTPUT"
@@ -154,9 +163,11 @@ jobs:
           APP: ${{ steps.conf.outputs.app }}
           SWA: ${{ steps.conf.outputs.swa }}
           API: ${{ steps.conf.outputs.api }}
+          HOST_VAR: ${{ vars.AZURE_STATIC_WEB_APP_HOST }}
         run: |
           set -uo pipefail
-          host="$(az staticwebapp show --name "$SWA" --resource-group "$APP" --query defaultHostname -o tsv)"
+          host="$HOST_VAR"
+          [ -n "$host" ] || host="$(az staticwebapp show --name "$SWA" --resource-group "$APP" --query defaultHostname -o tsv)"
           site="https://$host"
           want="$(grep -oE '/assets/index-[^"]+\.js' frontend/dist/index.html | head -1)"
           [ -n "$want" ] || { echo "::error::no /assets/index-*.js in the built index.html"; exit 1; }
