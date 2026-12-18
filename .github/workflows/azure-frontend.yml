@@ -1,8 +1,8 @@
-# Website: builds frontend/ and publishes it to its Azure Static Web App.
-# The upload token, one of two ways:
-# - Actions variable AZURE_STATIC_WEB_APP_HOST set: the secret
-#   AZURE_STATIC_WEB_APPS_API_TOKEN (both set by the platform repo: scripts/account.sh teams).
-# - otherwise: read at run time, signed in with OIDC as this repo's Azure identity (values in deploy/azure-deploy.conf).
+# Website: builds frontend/ and publishes it to its Azure Blob Storage static website.
+# Upload with an upload link limited to that website's files: the secret AZURE_WEB_SAS, with the
+# Actions variables AZURE_WEB_STORAGE (storage account) and AZURE_WEB_HOST (its web address),
+# all set by the platform repo (scripts/account.sh teams). The backend address comes from
+# WEB_ENV_VITE_API_URL in deploy/azure-deploy.conf.
 name: Deploy website to Azure
 
 on:
@@ -10,13 +10,11 @@ on:
     branches: [main]
     paths:
       - "frontend/**"
-      - "deploy/staticwebapp.config.json"
       - "deploy/azure-deploy.conf"
       - ".github/workflows/azure-frontend.yml"
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 concurrency:
@@ -34,36 +32,18 @@ jobs:
         id: conf
         shell: bash
         env:
-          CO_HOST: ${{ vars.AZURE_STATIC_WEB_APP_HOST }}
+          HOST: ${{ vars.AZURE_WEB_HOST }}
         run: |
           set -euo pipefail
           conf=deploy/azure-deploy.conf
-          get() {
-            awk -v k="$1" '{ sub(/\r$/, "") } /^[ \t]*#/ { next } index($0, "=") == 0 { next }
-              { key = substr($0, 1, index($0, "=") - 1); gsub(/^[ \t]+|[ \t]+$/, "", key)
-                if (key == k) { v = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); val = v } }
-              END { print val }' "$conf"
-          }
-          app="$(get APP_NAME)"; sub="$(get AZURE_SUBSCRIPTION_ID)"; tenant="$(get AZURE_TENANT_ID)"
-          client="$(get AZURE_CLIENT_ID)"; swa="$(get STATIC_WEB_APP_NAME)"
-          login=oidc; [ -z "${CO_HOST:-}" ] || login=token   # upload token from Actions settings
-
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "::notice::Deploys run only from main (this is ${GITHUB_REF}); skipping."
             echo "ready=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          missing=""
-          need="app sub tenant client swa"; [ "$login" = oidc ] || need="app"
-          for k in $need; do [ -n "${!k}" ] || missing="$missing $k"; done
-          if [ -n "$missing" ]; then
-            echo "::notice::The website isn't set up in Azure yet (empty in $conf:$missing). Ask the Azure platform owner (see deploy/AZURE.md). Skipping."
+          if [ -z "${HOST:-}" ]; then
+            echo "::notice::The website isn't set up in Azure yet (no AZURE_WEB_HOST variable). Ask the Azure platform owner. Skipping."
             echo "ready=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          echo "$app" | grep -Eq '^[a-z][a-z0-9-]{0,31}$' || { echo "::error::bad APP_NAME"; exit 1; }
-          [ "$login" = token ] || echo "$swa" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,58}$' || { echo "::error::bad STATIC_WEB_APP_NAME"; exit 1; }
-          [ "$login" = token ] || for v in "$sub" "$tenant" "$client"; do echo "$v" | grep -Eq "$guid" || { echo "::error::bad ID in $conf"; exit 1; }; done
-
           # Website build settings: WEB_ENV_<NAME>=value -> <NAME>=value.
           # Public values only (they end up in the browser's JavaScript).
           : > "$RUNNER_TEMP/web-env"
@@ -79,17 +59,7 @@ jobs:
             *) echo "::error::WEB_ENV_VITE_API_URL in $conf is empty or not https://. It must be the backend's https:// address; without it the website can't reach the backend."
                exit 1 ;;
           esac
-
-          {
-            echo "ready=true"
-            echo "login=$login"
-            echo "app=$app"
-            echo "sub=$sub"
-            echo "tenant=$tenant"
-            echo "client=$client"
-            echo "swa=$swa"
-            echo "api=${api%/}"
-          } >> "$GITHUB_OUTPUT"
+          { echo "ready=true"; echo "api=${api%/}"; } >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
         if: steps.conf.outputs.ready == 'true'
@@ -102,6 +72,7 @@ jobs:
       - name: Build website
         if: steps.conf.outputs.ready == 'true'
         working-directory: frontend
+        shell: bash
         env:
           API: ${{ steps.conf.outputs.api }}
         run: |
@@ -120,78 +91,57 @@ jobs:
           echo "pointed $n built file(s) at $API"
           if grep -rqF 'http://127.0.0.1:8000' dist; then echo "::error::the built site still calls http://127.0.0.1:8000"; exit 1; fi
           grep -rqF "$API" dist/assets || { echo "::error::the built site doesn't contain the backend address $API"; exit 1; }
-          # Routing for a single-page app (deep links serve index.html; missing
-          # /assets files stay 404; cache headers).
-          cp ../deploy/staticwebapp.config.json dist/
-
-      - name: Sign in to Azure (OIDC, no stored secret)
-        if: steps.conf.outputs.ready == 'true' && steps.conf.outputs.login == 'oidc'
-        uses: azure/login@v3
-        with:
-          client-id: ${{ steps.conf.outputs.client }}
-          tenant-id: ${{ steps.conf.outputs.tenant }}
-          subscription-id: ${{ steps.conf.outputs.sub }}
-
-      - name: Get upload token
-        if: steps.conf.outputs.ready == 'true'
-        id: token
-        env:
-          LOGIN: ${{ steps.conf.outputs.login }}
-          TOKEN_SECRET: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
-          APP: ${{ steps.conf.outputs.app }}
-          SWA: ${{ steps.conf.outputs.swa }}
-        run: |
-          if [ "$LOGIN" = token ]; then token="$TOKEN_SECRET"
-          else token="$(az staticwebapp secrets list --name "$SWA" --resource-group "$APP" --query properties.apiKey -o tsv)"; fi
-          if [ -z "$token" ]; then echo "::error::could not read the upload token of $SWA"; exit 1; fi
-          echo "::add-mask::$token"
-          echo "value=$token" >> "$GITHUB_OUTPUT"
 
       - name: Upload website
         if: steps.conf.outputs.ready == 'true'
-        uses: Azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ steps.token.outputs.value }}
-          action: upload
-          app_location: frontend/dist
-          skip_app_build: true
-          skip_api_build: true
-
-      - name: Check the live site (up to 5 minutes)
-        if: steps.conf.outputs.ready == 'true'
+        shell: bash
         env:
-          APP: ${{ steps.conf.outputs.app }}
-          SWA: ${{ steps.conf.outputs.swa }}
+          AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_WEB_STORAGE }}
+          AZURE_STORAGE_SAS_TOKEN: ${{ secrets.AZURE_WEB_SAS }}
+        run: |
+          set -euo pipefail
+          [ -n "$AZURE_STORAGE_SAS_TOKEN" ] || { echo "::error::the secret AZURE_WEB_SAS is not set"; exit 1; }
+          [ -n "$AZURE_STORAGE_ACCOUNT" ] || { echo "::error::the variable AZURE_WEB_STORAGE is not set"; exit 1; }
+          # shellcheck disable=SC2016  # the website container's literal name
+          web='$web'
+          dist=frontend/dist; rest="$RUNNER_TEMP/site-rest"; rm -rf "$rest"; mkdir -p "$rest"
+          # Built files with a hash in their name never change: browsers keep them a year.
+          # The rest is checked on every visit. index.html goes up last, so a visitor never
+          # gets a page whose files aren't there yet.
+          (cd "$dist" && find . -type f ! -path './assets/*' ! -name index.html -exec cp --parents {} "$rest" \;)
+          if [ -d "$dist/assets" ]; then
+            az storage blob upload-batch -d "$web" --destination-path assets -s "$dist/assets" --overwrite \
+              --content-cache-control 'public, max-age=31536000, immutable' --only-show-errors -o none
+          fi
+          if [ -n "$(ls -A "$rest")" ]; then
+            az storage blob upload-batch -d "$web" -s "$rest" --overwrite --content-cache-control 'no-cache' --only-show-errors -o none
+          fi
+          az storage blob upload -c "$web" -n index.html -f "$dist/index.html" --overwrite \
+            --content-type 'text/html; charset=utf-8' --content-cache-control 'no-cache' --only-show-errors -o none
+          echo "uploaded to $AZURE_STORAGE_ACCOUNT"
+
+      - name: Check the live site
+        if: steps.conf.outputs.ready == 'true'
+        shell: bash
+        env:
           API: ${{ steps.conf.outputs.api }}
-          HOST_VAR: ${{ vars.AZURE_STATIC_WEB_APP_HOST }}
+          HOST: ${{ vars.AZURE_WEB_HOST }}
         run: |
           set -uo pipefail
-          host="$HOST_VAR"
-          [ -n "$host" ] || host="$(az staticwebapp show --name "$SWA" --resource-group "$APP" --query defaultHostname -o tsv)"
-          site="https://$host"
+          site="https://$HOST"
           want="$(grep -oE '/assets/index-[^"]+\.js' frontend/dist/index.html | head -1)"
           [ -n "$want" ] || { echo "::error::no /assets/index-*.js in the built index.html"; exit 1; }
           # fetch URL: download to a file, then search it. (Piping curl into
           # "grep -q" fails under pipefail: grep stops at the first match and
           # curl then reports error 23 for the unread rest.)
           page="$RUNNER_TEMP/live-page"
-          fetch() { curl -fsS --max-time 15 -o "$page" "$1"; }
-          deadline=$((SECONDS + 300))
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            # The new build is live once its main script name is in the served page.
-            if fetch "$site/" && grep -qF "$want" "$page"; then
-              { fetch "$site/overview/some/deep/link" && grep -qF "$want" "$page"; } \
-                || { echo "::error::a deep link ($site/overview/some/deep/link) does not serve the app"; exit 1; }
-              { fetch "$site$want" && grep -qF "$API" "$page"; } \
-                || { echo "::error::the live site's JavaScript doesn't contain $API"; exit 1; }
-              code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$site/assets/does-not-exist-0000.js")"
-              [ "$code" = 404 ] || { echo "::error::a missing /assets file returned $code, not 404"; exit 1; }
-              echo "Live: $site (backend $API)"
-              echo "### Website deployed to $site (backend $API)" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            echo "waiting for the new version at $site ..."
-            sleep 10
-          done
-          echo "::error::$site did not serve the new build within 5 minutes"
-          exit 1
+          fetch() { curl -sS --max-time 15 -o "$page" "$1"; }
+          # The new build is live once its main script name is in the served page.
+          { fetch "$site/" && grep -qF "$want" "$page"; } || { echo "::error::$site/ does not serve the new build"; exit 1; }
+          # A deep link must serve the app too (Blob Storage answers it with status 404 and the app).
+          { fetch "$site/overview/some/deep/link" && grep -qF "$want" "$page"; } \
+            || { echo "::error::a deep link ($site/overview/some/deep/link) does not serve the app"; exit 1; }
+          { fetch "$site$want" && grep -qF "$API" "$page"; } \
+            || { echo "::error::the live site's JavaScript doesn't contain $API"; exit 1; }
+          echo "Live: $site (backend $API)"
+          echo "### Website deployed to $site (backend $API)" >> "$GITHUB_STEP_SUMMARY"
