@@ -401,17 +401,17 @@ The feed is sorted by type of source first (news, then social media, website, Yo
 
 | Text | Result |
 |---|---|
-| "Purva Parkridge - After Sales - Really Bad" | neutral. "Sales" is a good word and cancels "bad" |
-| "Purva Skywood not a good choice" | neutral |
+| "*(project)* - After Sales - Really Bad" | neutral. "Sales" is a good word and cancels "bad" |
+| "*(project)* not a good choice" | neutral |
 | "Not upto the mark" | neutral |
 | "I have requested for EOI refund back in 45 days. Still they are saying I will processed" | neutral |
-| "Purva Riviera - A (un) complete project?" | neutral |
-| "No water since 4 days in Provident Capella" | neutral |
+| "*(project)* - A (un) complete project?" | neutral |
+| "No water since 4 days in our building" | neutral |
 | "Lift not working for 2 months" | neutral |
 | "They took money and are not refunding" | neutral |
 | "Builder is not giving possession" | neutral |
-| "Cracks in walls of Purva Windermere" | neutral |
-| "Don't buy from Puravankara" | neutral |
+| "Cracks in the walls of my flat" | neutral |
+| "Don't buy from this builder" | neutral |
 | "Possession delayed by 3 years, no response" | negative |
 | "Water seepage in every room of my flat" | negative |
 
