@@ -1,8 +1,8 @@
 # Bugs
 
-Line numbers are for commit `dcb1927`. The bugs are sorted by how much they matter.
+Line numbers are for commit `dcb1927`. The table is sorted by how much they matter. Number 27 was found in a second review and is described at the end.
 
-8 high, 12 medium, 6 low.
+9 high, 12 medium, 6 low.
 
 Bugs marked *tested* were reproduced: the server code was run on its own with the stored data and without internet, and the real dashboard was opened on a local page with the same data. On the live service only read requests were made.
 
@@ -12,6 +12,7 @@ Bugs marked *tested* were reproduced: the server code was run on its own with th
 | [2](#bug-2) | High | Some stored alerts and comments have no real source |
 | [3](#bug-3) | High | Serious news is ignored when it mentions a manager, director or advocate |
 | [4](#bug-4) | High | Harmless words count as negative, and can raise an emergency |
+| [27](#bug-27) | High | Most real complaints count as neutral |
 | [5](#bug-5) | High | Many numbers on the dashboard are fixed or made up |
 | [6](#bug-6) | High | Dismissed alerts come back after 10 seconds |
 | [7](#bug-7) | High | Everything collected is lost at each restart |
@@ -390,3 +391,38 @@ A missing date counts as "now" in the period filters, as "every year" in the yea
 The feed is sorted by type of source first (news, then social media, website, YouTube) and by date only inside each type. YouTube, the second largest source, is always at the end.
 
 **Fix:** sort by date, or change the text.
+
+<a id="bug-27"></a>
+## 27. Most real complaints count as neutral
+
+**Where:** `backend/ai/analyzer.py:60-137`; `backend/main.py:56-157`; `frontend/src/App.jsx:177-280`
+
+[Bug 4](#bug-4) shows good news that counts as bad. The opposite happens much more often. *Tested* with 13 typical complaints, the first five taken from the stored records: the word lists recognise 2 of them.
+
+| Text | Result |
+|---|---|
+| "Purva Parkridge - After Sales - Really Bad" | neutral. "Sales" is a good word and cancels "bad" |
+| "Purva Skywood not a good choice" | neutral |
+| "Not upto the mark" | neutral |
+| "I have requested for EOI refund back in 45 days. Still they are saying I will processed" | neutral |
+| "Purva Riviera - A (un) complete project?" | neutral |
+| "No water since 4 days in Provident Capella" | neutral |
+| "Lift not working for 2 months" | neutral |
+| "They took money and are not refunding" | neutral |
+| "Builder is not giving possession" | neutral |
+| "Cracks in walls of Purva Windermere" | neutral |
+| "Don't buy from Puravankara" | neutral |
+| "Possession delayed by 3 years, no response" | negative |
+| "Water seepage in every room of my flat" | negative |
+
+The AI should do better, but it hardly takes part: 482 of the 505 stored labels are exactly what the word lists give. The page doesn't say which method was used.
+
+The effect on the numbers:
+
+- Only 5 of 505 records are negative. None of the 18 customer reviews from MouthShut is.
+- MouthShut is the only source with real customer reviews. It is left out of the reputation score **and** of "customer satisfaction" (`backend/main.py:551-573`).
+- For 17 of the 18 reviews only the title of the page was saved, not the review itself.
+
+So the dashboard looks calm while customers complain.
+
+**Fix:** Let the AI decide and use the word lists only when it fails. Mark those records. Understand "not" before a good word, and don't let "sales" or "launch" cancel a complaint. Read the text and the stars of each review, and count reviews in the customer score.
